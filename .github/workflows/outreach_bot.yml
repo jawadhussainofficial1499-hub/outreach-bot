@@ -1,0 +1,43 @@
+name: B2B Cold Outreach Bot
+
+on:
+  schedule:
+    - cron: '0 */3 * * *'   # every 3 hours, 24/7 (~8 runs/day, ~120 emails/day)
+  workflow_dispatch:          # manual trigger from GitHub UI
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Restore contacted list
+        uses: actions/cache@v4
+        with:
+          path: contacted.txt
+          key: contacted-${{ github.run_id }}
+          restore-keys: contacted-
+
+      - name: Run outreach bot
+        env:
+          ANTHROPIC_API_KEY:  ${{ secrets.ANTHROPIC_API_KEY }}
+          GMAIL_ADDRESS:      ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: node main.js
+
+      - name: Upload outreach log
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: outreach-log-${{ github.run_number }}
+          path: outreach_log.csv
+          retention-days: 30

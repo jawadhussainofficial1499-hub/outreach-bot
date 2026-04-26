@@ -1,0 +1,16 @@
+{
+  "name": "outreach-bot",
+  "version": "1.0.0",
+  "description": "B2B cold outreach bot — finds business emails via Google, sends AI cold emails via Gmail",
+  "main": "main.js",
+  "scripts": {
+    "start": "node main.js"
+  },
+  "author": "Jawad Hussain | JAIDI",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.40.0",
+    "nodemailer": "^6.9.0"
+  }
+}
