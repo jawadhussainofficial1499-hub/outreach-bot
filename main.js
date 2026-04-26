@@ -1,8 +1,8 @@
 /**
  * B2B Cold Outreach Bot
- * Finds real businesses from Clutch.co + Manta.com + Yell.com
- * Generates email patterns, sends AI cold emails via Gmail
- * Runs 24/7 on GitHub Actions
+ * Reads real company domains from leads.json
+ * Finds emails on their websites → AI cold email → sends via Gmail
+ * Runs every 3 hours on GitHub Actions (24/7 without PC)
  */
 
 const Anthropic  = require("@anthropic-ai/sdk");
@@ -16,6 +16,7 @@ const GMAIL_ADDR     = process.env.GMAIL_ADDRESS || "jawadhussainofficial1499@gm
 const GMAIL_PASS     = process.env.GMAIL_APP_PASSWORD;
 const CONTACTED_FILE = "contacted.txt";
 const LOG_FILE       = "outreach_log.csv";
+const LEADS_FILE     = "leads.json";
 
 const JAWAD_BIO = `
 Name: Jawad Hussain | Company: JAIDI
@@ -25,25 +26,18 @@ Proof: Helped a Dubai cafe go from 8 to 23 bookings/month in 6 weeks with AI
 WhatsApp: +923105625839 | Email: jawadhussainofficial1499@gmail.com
 `;
 
-// ─── TARGET SOURCES (real B2B directories) ───────────────────────────────────
-const SOURCES = [
-  // Clutch.co — verified agency listings
-  { url: "https://clutch.co/agencies/digital-marketing/uae",      niche: "Marketing Agency",  location: "UAE" },
-  { url: "https://clutch.co/real-estate/uae",                      niche: "Real Estate",       location: "UAE" },
-  { url: "https://clutch.co/agencies/digital-marketing/gb",        niche: "Marketing Agency",  location: "UK" },
-  { url: "https://clutch.co/agencies/digital-marketing/us/new-york", niche: "Marketing Agency", location: "USA" },
-  { url: "https://clutch.co/developers/artificial-intelligence",   niche: "AI/Tech",           location: "Global" },
-  { url: "https://clutch.co/agencies/seo",                         niche: "SEO Agency",        location: "Global" },
-  // AppFutura — development company directory
-  { url: "https://www.appfutura.com/app-developers/united-arab-emirates", niche: "Tech Company", location: "UAE" },
-  { url: "https://www.appfutura.com/app-developers/united-kingdom",       niche: "Tech Company", location: "UK" },
-  // GoodFirms — software company directory
-  { url: "https://www.goodfirms.co/directory/country/top-software-development-companies/ae", niche: "Software Agency", location: "UAE" },
-  { url: "https://www.goodfirms.co/directory/country/top-software-development-companies/gb", niche: "Software Agency", location: "UK" },
-];
+// ─── EMAIL PATTERNS ────────────────────────────────────────────────────────
+// For each domain, try these patterns (most likely to exist for small businesses)
+function emailPatterns(domain) {
+  return [
+    `info@${domain}`,
+    `contact@${domain}`,
+    `hello@${domain}`,
+  ];
+}
 
 // ─── HTTP HELPER ──────────────────────────────────────────────────────────────
-function httpGet(url, timeoutMs = 15000) {
+function httpGet(url, timeoutMs = 12000) {
   return new Promise((resolve) => {
     const lib = url.startsWith("https") ? https : http;
     try {
@@ -52,16 +46,18 @@ function httpGet(url, timeoutMs = 15000) {
           "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
           "Accept": "text/html,application/xhtml+xml,*/*;q=0.9",
           "Accept-Language": "en-US,en;q=0.9",
-          "Cache-Control": "no-cache",
         },
         timeout: timeoutMs,
       }, res => {
         if ([301,302,303,307,308].includes(res.statusCode) && res.headers.location) {
-          return httpGet(res.headers.location, timeoutMs).then(resolve);
+          const next = res.headers.location.startsWith("http")
+            ? res.headers.location
+            : `https://${url.split("/")[2]}${res.headers.location}`;
+          return httpGet(next, timeoutMs).then(resolve);
         }
         let d = "";
         res.setEncoding("utf8");
-        res.on("data", c => { d += c; if (d.length > 300000) res.destroy(); });
+        res.on("data", c => { d += c; if (d.length > 150000) res.destroy(); });
         res.on("end", () => resolve(d));
         res.on("error", () => resolve(""));
       });
@@ -71,139 +67,78 @@ function httpGet(url, timeoutMs = 15000) {
   });
 }
 
-// ─── DOMAIN + EMAIL EXTRACTION ───────────────────────────────────────────────
-function extractDomains(html) {
-  const domains = new Set();
-  // Find website links in directory listings
-  const patterns = [
-    /href="(https?:\/\/(?!clutch|appfutura|goodfirms|google|bing|facebook|linkedin|twitter|youtube|instagram|amazon|wikipedia)[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,6})[^"]*"/g,
-    /website[^>]*>[^<]*<a[^>]+href="(https?:\/\/[a-zA-Z0-9.\-]{5,60})[^"]*"/gi,
-  ];
-  for (const p of patterns) {
-    let m;
-    while ((m = p.exec(html)) !== null) {
-      try {
-        const parsed = new URL(m[1]);
-        const domain = parsed.hostname.replace("www.", "");
-        if (domain.length > 4 && domain.includes(".") && !domain.includes("..")) {
-          domains.add(domain);
-        }
-      } catch {}
-    }
-  }
-  return [...domains].slice(0, 20);
-}
-
-function extractDirectEmails(html) {
-  if (!html) return [];
+// ─── EMAIL EXTRACTION FROM WEBSITE ───────────────────────────────────────────
+function extractEmails(html) {
+  if (!html || html.length < 100) return [];
   const mailtoRe = /mailto:([a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})/gi;
   const emailRe  = /\b([a-zA-Z0-9._%+\-]{2,30}@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,6})\b/g;
   const found = [];
   let m;
-  while ((m = mailtoRe.exec(html)) !== null) found.unshift(m[1]);
-  while ((m = emailRe.exec(html))   !== null) found.push(m[1]);
+  while ((m = mailtoRe.exec(html)) !== null) found.unshift(m[1]); // mailto: first (more reliable)
+  while ((m = emailRe.exec(html))  !== null) found.push(m[1]);
   return [...new Set(found)].filter(e =>
     !e.includes("example.") && !e.includes("domain.") && !e.includes("sentry.") &&
     !e.includes("google.") && !e.includes("schema.") && !e.includes("w3.") &&
-    !e.includes("openssl") && !e.includes("your@") && !e.includes("user@") &&
-    !e.includes("email@") && !e.includes("name@") && !e.includes("test@") &&
-    !e.includes("wordpress") && !e.includes("wix.") && !e.includes("noreply") &&
-    !e.includes("@2x") && !e.includes("@3x") && e.length > 6 && e.length < 60
+    !e.includes("noreply") && !e.includes("no-reply") && !e.includes("your@") &&
+    !e.includes("user@") && !e.includes("email@") && !e.includes("name@") &&
+    !e.includes("test@") && !e.includes("wordpress") && !e.includes("@2x") &&
+    e.length > 6 && e.length < 60
   );
 }
 
-// Generate likely email patterns for a domain
-function emailPatterns(domain) {
-  return [
-    `info@${domain}`,
-    `contact@${domain}`,
-    `hello@${domain}`,
-    `business@${domain}`,
-  ];
-}
-
-// Scrape a business website for actual emails
-async function scrapeWebsiteEmails(domain) {
+async function findEmailsOnWebsite(domain) {
   const pages = [
     `https://${domain}`,
     `https://${domain}/contact`,
     `https://${domain}/contact-us`,
     `https://${domain}/about`,
+    `https://www.${domain}`,
+    `https://www.${domain}/contact`,
   ];
   for (const url of pages) {
     try {
-      const html = await httpGet(url, 8000);
-      const emails = extractDirectEmails(html);
-      if (emails.length > 0) return emails;
+      const html = await httpGet(url, 9000);
+      const emails = extractEmails(html).filter(e => e.includes(domain.split(".")[0]) ||
+        e.startsWith("info@") || e.startsWith("contact@") || e.startsWith("hello@") ||
+        e.startsWith("business@") || e.startsWith("admin@"));
+      if (emails.length > 0) return emails.slice(0, 2);
       await delay(400);
     } catch {}
   }
   return [];
 }
 
-async function findLeadsFromSource(source) {
-  const leads = []; // [{ email, domain, company }]
-
-  // Step 1: Scrape directory page
-  const html = await httpGet(source.url, 15000);
-  if (!html || html.length < 500) return leads;
-
-  // Step 2: Extract direct emails from directory page
-  const directEmails = extractDirectEmails(html);
-  directEmails.forEach(e => leads.push({ email: e, domain: e.split("@")[1], company: "" }));
-
-  // Step 3: Extract company website domains
-  const domains = extractDomains(html);
-  console.log(`    found ${domains.length} company domains, ${directEmails.length} direct emails`);
-
-  // Step 4: For each domain, try to find real emails, fallback to patterns
-  for (const domain of domains.slice(0, 8)) {
-    if (leads.length >= 10) break;
-    const found = await scrapeWebsiteEmails(domain);
-    if (found.length > 0) {
-      found.slice(0, 2).forEach(e => leads.push({ email: e, domain, company: domain }));
-    } else {
-      // Use email patterns as fallback
-      emailPatterns(domain).slice(0, 2).forEach(e => leads.push({ email: e, domain, company: domain }));
-    }
-    await delay(800);
-  }
-
-  return leads;
-}
-
 // ─── CLAUDE AI ────────────────────────────────────────────────────────────────
 const ai = new Anthropic({ apiKey: ANTHROPIC_KEY });
 
-async function writeColdEmail(email, niche, location, company) {
+async function writeColdEmail(email, company, niche, location) {
   const m = await ai.messages.create({
     model: "claude-haiku-4-5-20251001",
     max_tokens: 300,
     messages: [{ role: "user", content:
-      `Write a cold email from Jawad Hussain to the owner/decision maker of a ${niche} company in ${location}.
+      `Write a cold email from Jawad Hussain to the owner/decision maker at ${company}, a ${niche} company in ${location}.
 
-Company: ${company || "a " + niche + " company"}
 Email: ${email}
 BIO: ${JAWAD_BIO}
 
 Rules:
-1. Subject: specific pain point for ${niche} (not generic)
-2. Opening: one real problem ${niche} businesses face
-3. ONE result from the bio proving you solve this
+1. Subject: specific pain point for ${niche} (make it curiosity-driven, not generic)
+2. First line: acknowledge ONE real problem ${niche} businesses have right now
+3. ONE proof point from the bio that shows you solved it
 4. CTA: "5-min WhatsApp call? +923105625839"
-5. Max 80 words body. Sound human, not corporate. No "I hope this email finds you well".
+5. Max 80 words body. Sound like a human. No "I hope this finds you well". No fluff.
 
 Format:
-SUBJECT: [subject here]
+SUBJECT: [subject]
 BODY:
-[body here]`
+[body]`
     }]
   });
   const text = m.content[0].text.trim();
   const sub  = text.match(/SUBJECT:\s*(.+)/);
   const body = text.match(/BODY:\s*([\s\S]+)/);
   return {
-    subject: sub  ? sub[1].trim()  : `Quick question about your ${niche} business`,
+    subject: sub  ? sub[1].trim()  : `Quick question for ${company}`,
     body:    body ? body[1].trim() : text,
   };
 }
@@ -221,7 +156,7 @@ async function sendEmail(toEmail, subject, body) {
     });
     return true;
   } catch (e) {
-    console.log(`    Email failed: ${e.message}`);
+    console.log(`    Send failed: ${e.message}`);
     return false;
   }
 }
@@ -232,11 +167,11 @@ function loadContacted() {
   catch { return new Set(); }
 }
 function saveContacted(s) { fs.writeFileSync(CONTACTED_FILE, [...s].join("\n")); }
-function appendLog(email, niche, location, company, subject, sent) {
+function appendLog(email, company, niche, location, subject, sent) {
   if (!fs.existsSync(LOG_FILE))
-    fs.writeFileSync(LOG_FILE, "Time,Email,Niche,Location,Company,Subject,Sent\n");
+    fs.writeFileSync(LOG_FILE, "Time,Email,Company,Niche,Location,Subject,Sent\n");
   fs.appendFileSync(LOG_FILE,
-    `"${new Date().toISOString()}","${email}","${niche}","${location}","${company}","${subject.replace(/"/g,"'")}","${sent}"\n`);
+    `"${new Date().toISOString()}","${email}","${company}","${niche}","${location}","${subject.replace(/"/g,"'")}","${sent}"\n`);
 }
 
 function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
@@ -245,32 +180,50 @@ function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
 async function main() {
   console.log(`\n${"═".repeat(60)}\n  OUTREACH BOT  ${new Date().toISOString()}\n${"═".repeat(60)}\n`);
 
+  // Load leads from file
+  let leads = [];
+  try { leads = JSON.parse(fs.readFileSync(LEADS_FILE, "utf8")); }
+  catch { console.log("[WARN] leads.json not found"); process.exit(0); }
+
   const contacted = loadContacted();
   let sent = 0;
   const MAX_PER_RUN = 15;
 
-  for (const source of SOURCES) {
+  // Shuffle leads so we rotate through them on each run
+  leads.sort(() => Math.random() - 0.5);
+
+  for (const lead of leads) {
     if (sent >= MAX_PER_RUN) break;
-    process.stdout.write(`[SOURCE] ${source.niche} / ${source.location} (${source.url.split("/")[2]}) ... `);
+    const { domain, company, niche, location } = lead;
 
-    const leads = await findLeadsFromSource(source);
-    console.log(`${leads.length} leads`);
+    process.stdout.write(`[${company}] (${domain}) ... `);
 
-    for (const lead of leads) {
+    // Step 1: Try to find real email on their website
+    const realEmails = await findEmailsOnWebsite(domain);
+
+    // Step 2: Fallback to email patterns if no real email found
+    const candidates = realEmails.length > 0
+      ? realEmails
+      : emailPatterns(domain);
+
+    // Filter already contacted
+    const newEmails = candidates.filter(e => !contacted.has(e));
+    console.log(`${newEmails.length > 0 ? newEmails[0] : "all contacted"}`);
+
+    for (const email of newEmails.slice(0, 2)) {
       if (sent >= MAX_PER_RUN) break;
-      if (contacted.has(lead.email)) continue;
-      contacted.add(lead.email);
+      contacted.add(email);
 
       try {
-        const { subject, body } = await writeColdEmail(lead.email, source.niche, source.location, lead.company);
-        const ok = await sendEmail(lead.email, subject, body);
-        appendLog(lead.email, source.niche, source.location, lead.company, subject, ok);
+        const { subject, body } = await writeColdEmail(email, company, niche, location);
+        const ok = await sendEmail(email, subject, body);
+        appendLog(email, company, niche, location, subject, ok);
         if (ok) {
           sent++;
-          console.log(`  ✉  Sent to ${lead.email} [${source.niche}]`);
+          console.log(`  ✉  Sent → ${email} [${company}]`);
         }
       } catch (e) {
-        console.log(`  [ERR] ${lead.email}: ${e.message}`);
+        console.log(`  [ERR] ${email}: ${e.message}`);
       }
 
       await delay(2000);
@@ -278,7 +231,7 @@ async function main() {
   }
 
   saveContacted(contacted);
-  console.log(`\n${"═".repeat(60)}\n  Sent: ${sent} emails\n${"═".repeat(60)}\n`);
+  console.log(`\n${"═".repeat(60)}\n  Sent: ${sent} cold emails\n${"═".repeat(60)}\n`);
 }
 
 main().catch(console.error);
